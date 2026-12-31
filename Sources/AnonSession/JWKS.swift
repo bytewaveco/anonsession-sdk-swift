@@ -240,9 +240,13 @@ public actor JwksVerifier {
     ///
     /// - Throws: ``AnonSessionError`` with code `"jwks_fetch_failed"` when the fetch or JSON decode fails.
     public func refreshKeys() async throws {
+        let task = getOrStartRefreshTask()
+        try await task.value
+    }
+
+    private func getOrStartRefreshTask() -> Task<Void, Error> {
         if let existing = inflightRefresh {
-            try await existing.value
-            return
+            return existing
         }
 
         inflightRefreshSeq &+= 1
@@ -260,7 +264,18 @@ public actor JwksVerifier {
             }
         }
         inflightRefresh = task
-        try await task.value
+        return task
+    }
+
+    private func isInFailureBackoff(now: Int64) -> Bool {
+        guard failureBackoffMs > 0,
+              !cachedKeys.isEmpty,
+              let cachedAt = cachedAtMs,
+              (now &- cachedAt) <= maxStaleMs,
+              let failedAt = lastFailedRefreshAtMs else {
+            return false
+        }
+        return (now &- failedAt) < failureBackoffMs
     }
 
     private func finishRefreshSuccess(seq: UInt64, keys: [String: JwkKey]) {
@@ -349,18 +364,16 @@ public actor JwksVerifier {
         let hasKeys = !cachedKeys.isEmpty
         let age: Int64 = cachedAtMs.map { now &- $0 } ?? Int64.max
         let stale = cachedAtMs == nil || age > cacheTtlMs
-        let inFailureBackoff = hasKeys
-            && age <= maxStaleMs
-            && (lastFailedRefreshAtMs.map { (now &- $0) < failureBackoffMs } ?? false)
-        let capturedFlight = inflightRefresh
+        let inFailureBackoff = isInFailureBackoff(now: now)
 
         if hasKeys && (!stale || inFailureBackoff), let key = cachedKeys[kid] {
             return key
         }
 
         if (!hasKeys || stale) && !inFailureBackoff {
+            let flight = getOrStartRefreshTask()
             do {
-                try await refreshKeys()
+                try await flight.value
             } catch {
                 let stillHasKeys = !cachedKeys.isEmpty
                 let stillWithinMaxStale = cachedAtMs.map { (clockMs() &- $0) <= maxStaleMs } ?? false
@@ -368,15 +381,14 @@ public actor JwksVerifier {
                     throw error
                 }
             }
+            if let key = cachedKeys[kid] {
+                return key
+            }
         }
 
-        if let key = cachedKeys[kid] {
-            return key
-        }
-
-        // Join an active refresh before applying kid-miss cooldown so concurrent callers
-        // verifying a newly rotated key do not falsely receive unknown_kid.
-        if let activeFlight = inflightRefresh ?? capturedFlight {
+        // Missing kid path: first join any active inflightRefresh before checking cooldown/backoff
+        // so concurrent callers verifying a newly rotated key do not falsely receive unknown_kid.
+        if let activeFlight = inflightRefresh {
             _ = try? await activeFlight.value
             if let key = cachedKeys[kid] {
                 return key
@@ -384,18 +396,26 @@ public actor JwksVerifier {
         }
 
         let nowAfter = clockMs()
-        let canForce = lastForcedRefreshAtMs == nil || (nowAfter &- lastForcedRefreshAtMs!) >= kidMissCooldownMs
-        if canForce {
-            lastForcedRefreshAtMs = nowAfter
-            do {
-                try await refreshKeys()
-            } catch {
-                return nil
-            }
-            return cachedKeys[kid]
+        if isInFailureBackoff(now: nowAfter) {
+            return nil
         }
 
-        return nil
+        let canForce = kidMissCooldownMs <= 0
+            || lastForcedRefreshAtMs == nil
+            || (nowAfter &- lastForcedRefreshAtMs!) >= kidMissCooldownMs
+        guard canForce else {
+            return nil
+        }
+
+        // Atomically update lastForcedRefreshAtMs and reserve inflightRefresh before suspending.
+        lastForcedRefreshAtMs = nowAfter
+        let forcedFlight = getOrStartRefreshTask()
+        do {
+            try await forcedFlight.value
+        } catch {
+            return nil
+        }
+        return cachedKeys[kid]
     }
 
     /// Verifies a compact JWS/JWT signature and validates header, expiry, not-before, issuer, audience, and subject claims.

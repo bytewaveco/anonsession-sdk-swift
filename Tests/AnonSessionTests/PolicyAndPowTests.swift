@@ -5,7 +5,7 @@ import XCTest
 
 final class PolicyAndPowTests: XCTestCase {
     func testVersionConstant() {
-        XCTAssertEqual(AnonSessionVersion.current, "0.3.2")
+        XCTAssertEqual(AnonSessionVersion.current, "0.3.3")
     }
 
     func testURLSessionIsolatedConfiguration() {

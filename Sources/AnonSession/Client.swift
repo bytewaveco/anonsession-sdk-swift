@@ -176,6 +176,9 @@ public actor AnonSessionClient {
     private var handoffGenerations: [String: UInt64] = [:]
     private var inflightSession: Task<ActiveAnonSession, Error>?
     private var inflightSessionSeq: UInt64 = 0
+    private var refreshCookie: String?
+    private var storageLocked = false
+    private var storageWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// Creates a configured `AnonSessionClient`.
     ///
@@ -212,10 +215,57 @@ public actor AnonSessionClient {
         claimOutcome
     }
 
+    private func withStorageLock<T>(_ operation: () async throws -> T) async rethrows -> T {
+        if storageLocked {
+            await withCheckedContinuation { continuation in
+                storageWaiters.append(continuation)
+            }
+        } else {
+            storageLocked = true
+        }
+        defer {
+            if storageWaiters.isEmpty {
+                storageLocked = false
+            } else {
+                let next = storageWaiters.removeFirst()
+                next.resume()
+            }
+        }
+        return try await operation()
+    }
+
+    private func cookieHeaders(overrideCookie: String? = nil) -> [String: String] {
+        guard transport == .cookie else {
+            return [:]
+        }
+        let cookie = overrideCookie ?? refreshCookie
+        guard let cookie = cookie, !cookie.isEmpty else {
+            return [:]
+        }
+        return ["Cookie": "as_refresh=\(cookie)"]
+    }
+
+    private func applyRefreshCookieUpdate(
+        _ update: RefreshCookieUpdate,
+        principalChanged: Bool
+    ) {
+        switch update {
+        case let .set(value):
+            refreshCookie = value
+        case .cleared:
+            refreshCookie = nil
+        case .unchanged:
+            if principalChanged {
+                refreshCookie = nil
+            }
+        }
+    }
+
     /// Clears all local in-memory and persisted credentials (including terminal claimed state)
     /// so a fresh anonymous session may be started explicitly.
     public func reset() async {
         generation &+= 1
+        handoffGenerations.removeAll()
         principalId = nil
         accessToken = nil
         expiresAt = 0
@@ -223,11 +273,12 @@ public actor AnonSessionClient {
         claimOutcome = nil
         inflightSession = nil
         inflightSessionSeq &+= 1
+        refreshCookie = nil
 
         if transport == .bearer {
-            await storage.removeItem(storageKey)
-        } else {
-            await http.clearCookies()
+            await withStorageLock {
+                await storage.removeItem(storageKey)
+            }
         }
     }
 
@@ -246,8 +297,10 @@ public actor AnonSessionClient {
 
     /// Hydrates the client with an externally minted or refreshed session.
     ///
-    /// When switching to a different `principalId` with no `refreshToken` in `.bearer` mode,
-    /// clears any previously stored refresh token so the old principal cannot overwrite the new one.
+    /// Always increments the session generation, clears pending handoff bindings, and detaches any
+    /// in-flight acquisition. In `.bearer` mode, when `refreshToken` is `nil` or empty, any stored
+    /// refresh token is removed unless the client already holds that exact same non-empty
+    /// `principalId` in memory.
     ///
     /// - Parameters:
     ///   - principalId: Canonical principal identifier (`prn_...`).
@@ -260,12 +313,15 @@ public actor AnonSessionClient {
         refreshToken: String?,
         expiresAt newExpiresAt: Int64
     ) async {
-        let principalChanged = principalId != nil && principalId != newPrincipalId
-        if principalChanged || claimed {
-            generation &+= 1
-            inflightSession = nil
-            inflightSessionSeq &+= 1
-        }
+        let samePrincipal = !claimed
+            && principalId != nil
+            && !principalId!.isEmpty
+            && principalId == newPrincipalId
+        generation &+= 1
+        let myGen = generation
+        handoffGenerations.removeAll()
+        inflightSession = nil
+        inflightSessionSeq &+= 1
         principalId = newPrincipalId
         accessToken = newAccessToken
         expiresAt = newExpiresAt
@@ -274,10 +330,18 @@ public actor AnonSessionClient {
 
         if transport == .bearer {
             if let refreshToken = refreshToken, !refreshToken.isEmpty {
-                await storage.setItem(storageKey, value: refreshToken)
-            } else if principalChanged {
-                await storage.removeItem(storageKey)
+                await withStorageLock {
+                    if generation == myGen {
+                        await storage.setItem(storageKey, value: refreshToken)
+                    }
+                }
+            } else if !samePrincipal {
+                await withStorageLock {
+                    await storage.removeItem(storageKey)
+                }
             }
+        } else if !samePrincipal {
+            refreshCookie = nil
         }
     }
 
@@ -306,35 +370,54 @@ public actor AnonSessionClient {
         principalId newPrincipalId: String,
         accessToken newAccessToken: String,
         refreshToken: String?,
+        refreshCookieUpdate: RefreshCookieUpdate,
         expiresAt newExpiresAt: Int64
     ) async throws {
-        if claimed {
-            throw Self.claimedError()
-        }
-        guard generation == startGen else {
-            return
-        }
-        let principalChanged = principalId != nil && principalId != newPrincipalId
-        principalId = newPrincipalId
-        accessToken = newAccessToken
-        expiresAt = newExpiresAt
+        try await withStorageLock {
+            if claimed {
+                throw Self.claimedError()
+            }
+            guard generation == startGen else {
+                return
+            }
+            let principalChanged = principalId != nil
+                && !principalId!.isEmpty
+                && principalId != newPrincipalId
+            if principalChanged {
+                generation &+= 1
+                handoffGenerations.removeAll()
+            }
+            principalId = newPrincipalId
+            accessToken = newAccessToken
+            expiresAt = newExpiresAt
 
-        if transport == .bearer {
-            if let refreshToken = refreshToken, !refreshToken.isEmpty {
-                await storage.setItem(storageKey, value: refreshToken)
-            } else if principalChanged {
-                await storage.removeItem(storageKey)
+            if transport == .bearer {
+                if let refreshToken = refreshToken, !refreshToken.isEmpty {
+                    await storage.setItem(storageKey, value: refreshToken)
+                } else if principalChanged {
+                    await storage.removeItem(storageKey)
+                }
+            } else {
+                applyRefreshCookieUpdate(
+                    refreshCookieUpdate,
+                    principalChanged: principalChanged
+                )
             }
         }
     }
 
-    private func mintFreshSession() async throws -> MintSessionResponse {
+    private func mintFreshSession() async throws -> (
+        session: MintSessionResponse,
+        refreshCookieUpdate: RefreshCookieUpdate
+    ) {
         if let mintEndpoint = mintEndpoint, !mintEndpoint.isEmpty {
-            return try await http.sendExternalPost(
+            let (data, response) = try await http.sendExternalPost(
                 urlString: mintEndpoint,
                 body: ["transport": .string(transport.rawValue)],
+                extraHeaders: cookieHeaders(),
                 as: MintSessionResponse.self
             )
+            return (data, response.refreshCookieUpdate)
         }
 
         let turnstileToken: String? = if let provider = getTurnstileToken {
@@ -349,13 +432,14 @@ public actor AnonSessionClient {
         }
 
         do {
-            let (data, _) = try await http.request(
+            let (data, response) = try await http.request(
                 method: "POST",
                 path: "/v1/sessions",
                 body: body,
+                extraHeaders: cookieHeaders(),
                 as: MintSessionResponse.self
             )
-            return data
+            return (data, response.refreshCookieUpdate)
         } catch let error as AnonSessionError {
             if AnonSessionPolicy.shouldRetryWithPow(
                 AutoPowRetryContext(
@@ -372,13 +456,14 @@ public actor AnonSessionClient {
                     "pow_challenge": .string(pow.challenge),
                     "pow_nonce": .string(nonce),
                 ]
-                let (retryData, _) = try await http.request(
+                let (retryData, retryResponse) = try await http.request(
                     method: "POST",
                     path: "/v1/sessions",
                     body: retryBody,
+                    extraHeaders: cookieHeaders(),
                     as: MintSessionResponse.self
                 )
-                return retryData
+                return (retryData, retryResponse.refreshCookieUpdate)
             }
             throw error
         }
@@ -434,8 +519,28 @@ public actor AnonSessionClient {
         return try await acquireSession(startGen: startGen)
     }
 
+    private func ensureCurrentGeneration(_ startGen: UInt64) throws {
+        if claimed {
+            throw Self.claimedError()
+        }
+        guard generation == startGen else {
+            throw Self.staleOperationError()
+        }
+    }
+
     private func acquireSession(startGen: UInt64) async throws -> ActiveAnonSession {
-        let storedRefresh: String? = transport == .bearer ? await storage.getItem(storageKey) : nil
+        let storedRefresh: String?
+        if transport == .bearer {
+            storedRefresh = try await withStorageLock {
+                try ensureCurrentGeneration(startGen)
+                let token = await storage.getItem(storageKey)
+                try ensureCurrentGeneration(startGen)
+                return token
+            }
+        } else {
+            try ensureCurrentGeneration(startGen)
+            storedRefresh = nil
+        }
 
         if transport == .cookie || (storedRefresh != nil && !storedRefresh!.isEmpty) {
             do {
@@ -459,17 +564,25 @@ public actor AnonSessionClient {
                     throw error
                 }
                 if transport == .bearer {
-                    await storage.removeItem(storageKey)
+                    await withStorageLock {
+                        if generation == startGen {
+                            await storage.removeItem(storageKey)
+                        }
+                    }
+                } else {
+                    refreshCookie = nil
                 }
             }
         }
 
-        let minted = try await mintFreshSession()
+        try ensureCurrentGeneration(startGen)
+        let (minted, refreshCookieUpdate) = try await mintFreshSession()
         try await commitIfCurrent(
             startGen: startGen,
             principalId: minted.principalId,
             accessToken: minted.accessToken,
             refreshToken: minted.refreshToken,
+            refreshCookieUpdate: refreshCookieUpdate,
             expiresAt: minted.expiresAt
         )
         return ActiveAnonSession(
@@ -500,17 +613,24 @@ public actor AnonSessionClient {
     }
 
     private func refreshForGeneration(startGen: UInt64) async throws -> RefreshSessionResponse {
-        var body: JSONObject = ["transport": .string(transport.rawValue)]
-        if transport == .bearer,
-           let rt = await storage.getItem(storageKey),
-           !rt.isEmpty {
-            body["refresh_token"] = .string(rt)
+        let (body, headers): (JSONObject, [String: String]) = try await withStorageLock {
+            try ensureCurrentGeneration(startGen)
+            var body: JSONObject = ["transport": .string(transport.rawValue)]
+            if transport == .bearer {
+                let rt = await storage.getItem(storageKey)
+                try ensureCurrentGeneration(startGen)
+                if let rt = rt, !rt.isEmpty {
+                    body["refresh_token"] = .string(rt)
+                }
+            }
+            return (body, cookieHeaders())
         }
 
-        let (data, _) = try await http.request(
+        let (data, response) = try await http.request(
             method: "POST",
             path: "/v1/sessions/refresh",
             body: body,
+            extraHeaders: headers,
             as: RefreshSessionResponse.self
         )
         try await commitIfCurrent(
@@ -518,6 +638,7 @@ public actor AnonSessionClient {
             principalId: data.principalId,
             accessToken: data.accessToken,
             refreshToken: data.refreshToken,
+            refreshCookieUpdate: response.refreshCookieUpdate,
             expiresAt: data.expiresAt
         )
         return data
@@ -525,38 +646,38 @@ public actor AnonSessionClient {
 
     /// Revokes the active anonymous refresh-token family on the server and clears local session state.
     ///
-    /// Local state and bearer storage are always cleared even if the network revocation call throws.
+    /// Local state, in-flight acquisition, handoff bindings, cookie state, and bearer storage are always
+    /// cleared even if the network revocation call throws.
     public func revoke() async throws {
-        var body: JSONObject = [:]
-        if transport == .bearer,
-           let rt = await storage.getItem(storageKey),
-           !rt.isEmpty {
-            body["refresh_token"] = .string(rt)
-        }
-
-        var caughtError: Error?
-        do {
-            try await http.sendRaw(method: "POST", path: "/v1/sessions/revoke", body: body)
-        } catch {
-            caughtError = error
-        }
+        let revokeCookieHeaders = cookieHeaders()
 
         generation &+= 1
+        handoffGenerations.removeAll()
+        inflightSession = nil
+        inflightSessionSeq &+= 1
         principalId = nil
         accessToken = nil
         expiresAt = 0
-        inflightSession = nil
-        inflightSessionSeq &+= 1
+        refreshCookie = nil
 
+        var body: JSONObject = [:]
         if transport == .bearer {
-            await storage.removeItem(storageKey)
-        } else {
-            await http.clearCookies()
+            let rt: String? = await withStorageLock {
+                let token = await storage.getItem(storageKey)
+                await storage.removeItem(storageKey)
+                return token
+            }
+            if let rt = rt, !rt.isEmpty {
+                body["refresh_token"] = .string(rt)
+            }
         }
 
-        if let error = caughtError {
-            throw error
-        }
+        try await http.sendRaw(
+            method: "POST",
+            path: "/v1/sessions/revoke",
+            body: body,
+            extraHeaders: revokeCookieHeaders
+        )
     }
 
     /// Starts a same-browser OAuth redirect upgrade intent bound to the current anonymous session.
@@ -567,7 +688,7 @@ public actor AnonSessionClient {
         _ = try await ensureSession()
         var body: JSONObject = [:]
         if transport == .bearer,
-           let rt = await storage.getItem(storageKey),
+           let rt = await withStorageLock({ await storage.getItem(storageKey) }),
            !rt.isEmpty {
             body["refresh_token"] = .string(rt)
         }
@@ -575,6 +696,7 @@ public actor AnonSessionClient {
             method: "POST",
             path: "/v1/claims/redirect",
             body: body,
+            extraHeaders: cookieHeaders(),
             as: RedirectClaimStarted.self
         )
         return data
@@ -594,7 +716,7 @@ public actor AnonSessionClient {
 
         var body: JSONObject = ["code_challenge": .string(challengeHex)]
         if transport == .bearer,
-           let rt = await storage.getItem(storageKey),
+           let rt = await withStorageLock({ await storage.getItem(storageKey) }),
            !rt.isEmpty {
             body["refresh_token"] = .string(rt)
         }
@@ -603,10 +725,13 @@ public actor AnonSessionClient {
             method: "POST",
             path: "/v1/claims/handoff",
             body: body,
+            extraHeaders: cookieHeaders(),
             as: HandoffClaimStarted.self
         )
 
-        handoffGenerations[started.handoffId] = startGen
+        if generation == startGen {
+            handoffGenerations[started.handoffId] = startGen
+        }
 
         return ActiveHandoff(
             handoffId: started.handoffId,
@@ -625,8 +750,7 @@ public actor AnonSessionClient {
     /// - Returns: Current ``HandoffPollResponse``.
     /// - Throws: ``AnonSessionError`` when PKCE verification or polling fails.
     public func pollHandoff(_ handoff: ActiveHandoff) async throws -> HandoffPollResponse {
-        let pollStartGen = generation
-        let recordedGen = handoffGenerations[handoff.handoffId]
+        let expectedGen = handoffGenerations[handoff.handoffId]
 
         let body: JSONObject = [
             "handoff_id": .string(handoff.handoffId),
@@ -640,9 +764,9 @@ public actor AnonSessionClient {
         )
 
         if data.status == .redeemed, let outcome = data.claim {
-            let expectedGen = recordedGen ?? pollStartGen
-            if generation == expectedGen {
+            if let expectedGen = expectedGen, generation == expectedGen {
                 generation &+= 1
+                handoffGenerations.removeAll()
                 principalId = outcome.principalId
                 accessToken = nil
                 expiresAt = 0
@@ -650,11 +774,12 @@ public actor AnonSessionClient {
                 claimOutcome = outcome
                 inflightSession = nil
                 inflightSessionSeq &+= 1
+                refreshCookie = nil
 
                 if transport == .bearer {
-                    await storage.removeItem(storageKey)
-                } else {
-                    await http.clearCookies()
+                    await withStorageLock {
+                        await storage.removeItem(storageKey)
+                    }
                 }
             }
         }
@@ -708,6 +833,14 @@ public actor AnonSessionClient {
             status: 409,
             code: "session_already_claimed",
             message: "Anonymous session has already been claimed; authenticate with your full account provider or call reset()"
+        )
+    }
+
+    private static func staleOperationError() -> AnonSessionError {
+        AnonSessionError(
+            status: 409,
+            code: "stale_session_operation",
+            message: "Session state changed while operation was in progress"
         )
     }
 }

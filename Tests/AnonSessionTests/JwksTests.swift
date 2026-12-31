@@ -325,6 +325,24 @@ final class JwksTests: XCTestCase {
         let countDuringBackoff = await transport.requestCount()
         XCTAssertEqual(countDuringBackoff, 3, "Failure backoff must suppress retries while serving eligible stale keys")
 
+        // Unknown kid within failureBackoffMs MUST ALSO respect failureBackoffMs and NOT hit upstream
+        let unknownDuringBackoff = try ES256TestKeyPair(kid: "kid_during_backoff").signJWT(
+            payload: TestJWTBuilder.defaultAnonPayload(exp: 1_700_005_000)
+        )
+        do {
+            _ = try await verifier.verifyAnonToken(unknownDuringBackoff)
+            XCTFail("Expected unknown_kid during failure backoff")
+        } catch let error as AnonSessionError {
+            XCTAssertEqual(error.status, 401)
+            XCTAssertEqual(error.code, "unknown_kid")
+        }
+        let countAfterUnknownDuringBackoff = await transport.requestCount()
+        XCTAssertEqual(
+            countAfterUnknownDuringBackoff,
+            3,
+            "Unknown kid during failureBackoff must NOT bypass failureBackoff to hit upstream"
+        )
+
         // Advance past maxStaleMs (600s) and failureBackoffMs: must fail with jwks_fetch_failed
         clock.advance(ms: 600_000)
         do {
@@ -333,6 +351,56 @@ final class JwksTests: XCTestCase {
         } catch let error as AnonSessionError {
             XCTAssertEqual(error.code, "jwks_fetch_failed")
         }
+    }
+
+    func testUnknownKidOnStaleOutageDoesNotDoubleFetch() async throws {
+        let key1 = ES256TestKeyPair(kid: "kid_1")
+        let unknownKey = ES256TestKeyPair(kid: "kid_missing")
+        let clock = TestClock(initialMs: 1_700_000_100_000)
+        let state = RotationMockState(doc: JwksDocument(keys: [key1.jwk]))
+
+        let transport = MockHTTPTransport { _, _ in
+            let (doc, _, shouldFail) = await state.nextResponse()
+            if shouldFail {
+                return MockHTTPTransport.errorResponse(statusCode: 503, code: "unavailable", message: "down")
+            }
+            return MockHTTPTransport.encodableResponse(value: doc)
+        }
+
+        let verifier = JwksVerifier(
+            options: JwksVerifierOptions(
+                jwksURL: "https://api.anonsession.com/v1/projects/prj_123/.well-known/jwks.json",
+                expectedIssuer: "https://api.anonsession.com/v1/projects/prj_123",
+                expectedAudience: "prj_123",
+                cacheTtlMs: 60_000,
+                maxStaleMs: 600_000,
+                kidMissCooldownMs: 0,
+                failureBackoffMs: 30_000,
+                transport: transport,
+                nowMs: { clock.nowMs() }
+            )
+        )
+
+        // Fill cache
+        let tok1 = try key1.signJWT(payload: TestJWTBuilder.defaultAnonPayload(exp: 1_700_005_000))
+        _ = try await verifier.verifyAnonToken(tok1)
+        let initCount = await transport.requestCount()
+        XCTAssertEqual(initCount, 1)
+
+        // Cache becomes stale and upstream starts failing; unknown kid triggers ONE refresh failure,
+        // and must NOT immediately do a second forced refresh even with kidMissCooldownMs == 0!
+        clock.advance(ms: 65_000)
+        await state.configure(doc: JwksDocument(keys: []), delayNs: 0, shouldFail: true)
+        let unknownTok = try unknownKey.signJWT(payload: TestJWTBuilder.defaultAnonPayload(exp: 1_700_005_000))
+        do {
+            _ = try await verifier.verifyAnonToken(unknownTok)
+            XCTFail("Expected unknown_kid")
+        } catch let error as AnonSessionError {
+            XCTAssertEqual(error.status, 401)
+            XCTAssertEqual(error.code, "unknown_kid")
+        }
+        let afterStaleUnknownCount = await transport.requestCount()
+        XCTAssertEqual(afterStaleUnknownCount, 2, "Stale refresh failure on unknown kid must respect failureBackoff and not double-fetch")
     }
 
     func testPeekUnverifiedJwtClaims() throws {

@@ -79,6 +79,29 @@ public struct AnonSessionHTTPResponse: Sendable, Equatable {
         }
         return AnonSessionHTTPHeaders.value(for: name, in: headers)
     }
+
+    /// Parsed `as_refresh` cookie update from `setCookieHeaders` (ignoring all other cookies).
+    public var refreshCookieUpdate: RefreshCookieUpdate {
+        AnonSessionHTTPHeaders.parseRefreshCookieUpdate(from: setCookieHeaders)
+    }
+
+    /// Parsed non-empty `as_refresh` cookie value from `setCookieHeaders`, or `nil` when absent or cleared.
+    public var refreshCookie: String? {
+        if case let .set(value) = refreshCookieUpdate {
+            return value
+        }
+        return nil
+    }
+}
+
+/// Result of parsing `Set-Cookie` headers strictly for the `as_refresh` cookie.
+public enum RefreshCookieUpdate: Sendable, Equatable {
+    /// No `as_refresh` `Set-Cookie` header was present in the response.
+    case unchanged
+    /// Server set `as_refresh` to a non-empty cookie value.
+    case set(String)
+    /// Server cleared or expired `as_refresh` (empty value, `Max-Age <= 0`, or epoch `Expires`).
+    case cleared
 }
 
 /// Injectable, strictly `Sendable` HTTP transport abstraction used by ``AnonSessionClient``,
@@ -96,8 +119,8 @@ public protocol AnonSessionHTTPTransport: Sendable {
 ///
 /// Always configures an ephemeral `URLSessionConfiguration` with `httpShouldSetCookies = false`,
 /// `httpCookieStorage = nil`, and `httpCookieAcceptPolicy = .never` so shared process cookie storage
-/// is never read or polluted across requests. Cookie-mode clients persist `as_refresh` in an isolated
-/// per-client cookie jar managed by ``AnonHTTPClient``.
+/// is never read or polluted across requests. Cookie-mode clients persist `as_refresh` in isolated
+/// per-client actor state on ``AnonSessionClient`` only after generation checks pass.
 public final class URLSessionHTTPTransport: AnonSessionHTTPTransport, Sendable {
     /// Default per-request network timeout in seconds (`30`).
     public static let defaultRequestTimeout: TimeInterval = 30
@@ -340,71 +363,55 @@ public enum AnonSessionHTTPHeaders: Sendable {
         let token = afterScheme.trimmingCharacters(in: .whitespacesAndNewlines)
         return token.isEmpty ? nil : token
     }
-}
 
-/// Isolated per-client cookie jar used exclusively when `persistCookies == true` (cookie transport mode).
-internal actor IsolatedCookieJar {
-    private var cookiesByHost: [String: [String: String]] = [:]
-
-    func store(setCookieHeaders: [String], for url: URL) {
-        guard let host = url.host?.lowercased() else { return }
+    /// Parses `Set-Cookie` header values strictly for the `as_refresh` cookie, ignoring all other cookies.
+    ///
+    /// - Parameter setCookieHeaders: Raw `Set-Cookie` header values returned by the server.
+    /// - Returns: ``RefreshCookieUpdate/set(_:)`` when `as_refresh` is set to a non-empty value,
+    ///   ``RefreshCookieUpdate/cleared`` when empty or expired (`Max-Age <= 0` or epoch `Expires`),
+    ///   or ``RefreshCookieUpdate/unchanged`` when `as_refresh` is absent.
+    public static func parseRefreshCookieUpdate(from setCookieHeaders: [String]) -> RefreshCookieUpdate {
+        var result: RefreshCookieUpdate = .unchanged
         for header in setCookieHeaders {
             let segments = header.split(separator: ";", omittingEmptySubsequences: false)
             guard let first = segments.first else { continue }
             let pair = first.trimmingCharacters(in: .whitespaces)
             guard let eqIndex = pair.firstIndex(of: "=") else { continue }
             let name = String(pair[..<eqIndex]).trimmingCharacters(in: .whitespaces)
+            guard name == "as_refresh" else { continue }
             let value = String(pair[pair.index(after: eqIndex)...]).trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else { continue }
 
             var shouldDelete = value.isEmpty
             for attrRaw in segments.dropFirst() {
-                let attr = attrRaw.trimmingCharacters(in: .whitespaces)
-                if attr.lowercased().hasPrefix("max-age=") {
+                let attr = attrRaw.trimmingCharacters(in: .whitespaces).lowercased()
+                if attr.hasPrefix("max-age=") {
                     let rawAge = attr.dropFirst("max-age=".count).trimmingCharacters(in: .whitespaces)
                     if let maxAge = Int(rawAge), maxAge <= 0 {
                         shouldDelete = true
                     }
-                } else if attr.lowercased() == "expires=thu, 01 jan 1970 00:00:00 gmt" {
+                } else if attr.hasPrefix("expires=") && attr.contains("1970") {
                     shouldDelete = true
                 }
             }
 
-            if shouldDelete {
-                cookiesByHost[host]?.removeValue(forKey: name)
-            } else {
-                var hostJar = cookiesByHost[host] ?? [:]
-                hostJar[name] = value
-                cookiesByHost[host] = hostJar
-            }
+            result = shouldDelete ? .cleared : .set(value)
         }
-    }
-
-    func cookieHeader(for url: URL) -> String? {
-        guard let host = url.host?.lowercased(),
-              let hostJar = cookiesByHost[host],
-              !hostJar.isEmpty else {
-            return nil
-        }
-        return hostJar
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key)=\($0.value)" }
-            .joined(separator: "; ")
-    }
-
-    func clear() {
-        cookiesByHost.removeAll()
+        return result
     }
 }
 
 /// Authenticated HTTP client used internally by ``AnonSessionClient`` and ``AnonSessionServer``.
+///
+/// Never persists response `Set-Cookie` headers directly; callers inspect
+/// ``AnonSessionHTTPResponse/refreshCookieUpdate`` and commit cookie state only after
+/// generation and lifecycle checks succeed.
 public final class AnonHTTPClient: Sendable {
     /// Normalized API base URL without a trailing slash.
     public let baseURL: String
 
     private let apiKey: String
     private let transport: any AnonSessionHTTPTransport
-    private let cookieJar: IsolatedCookieJar?
+    private let includeCookies: Bool
 
     /// Creates an authenticated `AnonHTTPClient`.
     ///
@@ -412,8 +419,8 @@ public final class AnonHTTPClient: Sendable {
     ///   - baseURL: AnonSession API base URL (default: ``defaultAnonSessionBaseURL``).
     ///   - apiKey: Publishable (`pk_...`) or secret (`sk_...`) API key.
     ///   - transport: Injectable HTTP transport (defaults to an isolated ``URLSessionHTTPTransport``).
-    ///   - persistCookies: When `true`, persists response cookies (such as `as_refresh`) in an isolated per-client jar;
-    ///     when `false`, never stores or replays cookies across requests.
+    ///   - persistCookies: When `true`, marks outgoing requests with `includeCookies = true` for cookie transport mode;
+    ///     response `Set-Cookie` headers are never auto-persisted by `AnonHTTPClient`.
     public init(
         baseURL: String = defaultAnonSessionBaseURL,
         apiKey: String,
@@ -424,7 +431,7 @@ public final class AnonHTTPClient: Sendable {
         self.baseURL = Self.trimTrailingSlashes(trimmed)
         self.apiKey = apiKey
         self.transport = transport ?? URLSessionHTTPTransport()
-        self.cookieJar = persistCookies ? IsolatedCookieJar() : nil
+        self.includeCookies = persistCookies
     }
 
     /// Underlying HTTP transport.
@@ -432,10 +439,8 @@ public final class AnonHTTPClient: Sendable {
         transport
     }
 
-    /// Clears any isolated per-client cookies (only applicable when `persistCookies == true`).
-    public func clearCookies() async {
-        await cookieJar?.clear()
-    }
+    /// No-op retained for API compatibility; cookie state is managed in generation-guarded actor state on ``AnonSessionClient``.
+    public func clearCookies() async {}
 
     /// Sends an authenticated JSON HTTP request and decodes the response body into `T`.
     ///
@@ -517,25 +522,15 @@ public final class AnonHTTPClient: Sendable {
             headers["Content-Type"] = "application/json"
         }
 
-        if let cookieJar = cookieJar,
-           AnonSessionHTTPHeaders.value(for: "Cookie", in: headers) == nil,
-           let storedCookie = await cookieJar.cookieHeader(for: url) {
-            headers["Cookie"] = storedCookie
-        }
-
         let request = AnonSessionHTTPRequest(
             method: method,
             url: url,
             headers: headers,
             body: encodedBody,
-            includeCookies: cookieJar != nil
+            includeCookies: includeCookies
         )
 
         let response = try await sendThroughTransport(request)
-
-        if let cookieJar = cookieJar, !response.setCookieHeaders.isEmpty {
-            await cookieJar.store(setCookieHeaders: response.setCookieHeaders, for: url)
-        }
 
         guard (200...299).contains(response.statusCode) else {
             let (code, message) = Self.readErrorDetails(body: response.body, status: response.statusCode)
@@ -555,8 +550,9 @@ public final class AnonHTTPClient: Sendable {
     internal func sendExternalPost<T: Decodable & Sendable>(
         urlString: String,
         body: JSONObject,
+        extraHeaders: [String: String] = [:],
         as responseType: T.Type = T.self
-    ) async throws -> T {
+    ) async throws -> (data: T, response: AnonSessionHTTPResponse) {
         guard let url = URL(string: urlString) else {
             throw AnonSessionError(
                 status: 400,
@@ -565,23 +561,17 @@ public final class AnonHTTPClient: Sendable {
             )
         }
         let encodedBody = try JSONEncoder().encode(JSONValue.object(body))
-        var headers: [String: String] = ["Content-Type": "application/json"]
-        if let cookieJar = cookieJar, let storedCookie = await cookieJar.cookieHeader(for: url) {
-            headers["Cookie"] = storedCookie
-        }
+        var headers = extraHeaders
+        headers["Content-Type"] = "application/json"
 
         let request = AnonSessionHTTPRequest(
             method: "POST",
             url: url,
             headers: headers,
             body: encodedBody,
-            includeCookies: cookieJar != nil
+            includeCookies: includeCookies
         )
         let response = try await sendThroughTransport(request)
-
-        if let cookieJar = cookieJar, !response.setCookieHeaders.isEmpty {
-            await cookieJar.store(setCookieHeaders: response.setCookieHeaders, for: url)
-        }
 
         guard (200...299).contains(response.statusCode) else {
             let text = String(data: response.body, encoding: .utf8) ?? ""
@@ -595,7 +585,8 @@ public final class AnonHTTPClient: Sendable {
         }
 
         do {
-            return try JSONDecoder().decode(T.self, from: response.body)
+            let decoded = try JSONDecoder().decode(T.self, from: response.body)
+            return (decoded, response)
         } catch {
             throw AnonSessionError(
                 status: 502,
