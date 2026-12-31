@@ -58,7 +58,9 @@ jobs:
             echo "::error::$tag is already published. Bump the version in anonsession-sdk first."
             exit 1
           fi
-          rsync -a --delete --exclude /.git --exclude /.github ../source/sdks/swift/ ./
+          # Compare contents: same-size files checked out in the same second look unchanged otherwise.
+          rsync -a --checksum --delete --exclude /.git --exclude /.github ../source/sdks/swift/ ./
+          diff -r --exclude=.git --exclude=.github ../source/sdks/swift .
           git add -A
           git diff --cached --stat
           if [[ "$DRY_RUN" == true ]]; then
