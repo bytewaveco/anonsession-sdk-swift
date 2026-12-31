@@ -11,7 +11,7 @@ Requires Swift 5.10+ (Swift 6 strict concurrency ready), macOS 13+, iOS 16+, tvO
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/bytewaveco/anonsession-sdk.git", from: "0.3.2"),
+    .package(url: "https://github.com/bytewaveco/anonsession-sdk-swift.git", from: "0.3.2"),
 ]
 ```
 
