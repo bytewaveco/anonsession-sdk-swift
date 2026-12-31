@@ -1,0 +1,73 @@
+name: Release
+
+# This repository is a copy of sdks/swift in bytewaveco/anonsession-sdk.
+# Change the SDK there. This workflow copies it here and tags the version.
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Show what would change without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: ${{ inputs.dry-run && 'Dry run' || 'Publish' }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mirror
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bytewaveco/anonsession-sdk
+          ref: main
+          path: source
+          persist-credentials: false
+      - name: Check that CI passed for the source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(git -C source rev-parse HEAD)
+          result=$(gh api "repos/bytewaveco/anonsession-sdk/actions/workflows/ci.yml/runs?head_sha=$sha&event=push" --jq '.workflow_runs[0].conclusion // "missing"')
+          if [[ "$result" != success ]]; then
+            echo "::error::CI for anonsession-sdk $sha is $result. Release after it passes."
+            exit 1
+          fi
+      - name: Copy the SDK and tag the version
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          sha=$(git -C source rev-parse HEAD)
+          version=$(sed -n 's/.*static let current = "\([^"]*\)".*/\1/p' source/sdks/swift/Sources/AnonSession/Version.swift)
+          test -n "$version"
+          tag="$version"
+          cd mirror
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+            echo "::error::$tag is already published. Bump the version in anonsession-sdk first."
+            exit 1
+          fi
+          rsync -a --delete --exclude /.git --exclude /.github ../source/sdks/swift/ ./
+          git add -A
+          git diff --cached --stat
+          if [[ "$DRY_RUN" == true ]]; then
+            echo "Dry run: would publish $tag from anonsession-sdk $sha" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "Release $tag" -m "Source: https://github.com/bytewaveco/anonsession-sdk/commit/$sha"
+          git tag -a "$tag" -m "Release $tag"
+          git push --atomic origin HEAD:main "$tag"
+          echo "Published $tag from anonsession-sdk $sha" >> "$GITHUB_STEP_SUMMARY"
